@@ -44,6 +44,33 @@ let woff_bytes = std::fs::read("font.woff")?;
 let otf_bytes = wuff::decompress_woff1(&woff_bytes)?;
 ```
 
+### Streaming
+
+The one-shot functions above need the whole WOFF file in memory. If the font is arriving over a
+network or being read from disk, the streaming decoders (`Woff2Decoder` and `Woff1Decoder`) can
+decode it incrementally instead. Feed the bytes in whatever chunks they arrive in, then call
+`finish` to get the decoded font:
+
+```rust
+let mut decoder = wuff::Woff2Decoder::new();
+while let Some(chunk) = next_chunk_from_network() {
+    decoder.push(&chunk)?;
+}
+let otf_bytes = decoder.finish()?;
+```
+
+The header and table directory are parsed as soon as they arrive and the compressed data is
+decompressed as it streams in, so the compressed file is never held in memory. The output is
+byte-identical to the one-shot API.
+
+With the `std` feature (enabled by `z`, and so by default) the decoders also implement
+`std::io::Write`, and there are helpers for decoding directly from a `std::io::Read`:
+
+```rust
+let file = std::fs::File::open("font.woff2")?;
+let otf_bytes = wuff::decompress_woff2_from_reader(file)?;
+```
+
 ### Custom decompressors
 
 If you'd rather not pull in the bundled compression crates (for example to share
@@ -60,6 +87,11 @@ let otf_bytes = decompress_woff2_with_custom_brotli(&woff2_bytes, &mut |input, h
 ```
 
 A matching `decompress_woff1_with_custom_z` is available for WOFF1.
+
+The streaming decoders accept custom decompressors too: implement the `StreamDecompressor` trait
+(incremental decompression of a single stream) and pass it to `Woff2Decoder::with_custom_brotli`
+or `Woff1Decoder::with_custom_z`. The bundled `BrotliDecompressor` and `ZlibDecompressor` types
+implement it.
 
 ## Conformance testing
 

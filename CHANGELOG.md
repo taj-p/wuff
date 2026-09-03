@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+- Add streaming decoders (`Woff2Decoder` and `Woff1Decoder`) which decode a font incrementally from
+  a stream of bytes, so the whole compressed file no longer has to be in memory before decoding
+  starts. Output is byte-identical to the one-shot functions.
+- Add the `StreamDecompressor` trait for plugging custom (incremental) Brotli/zlib implementations
+  into the streaming decoders, plus `BrotliDecompressor` and `ZlibDecompressor` implementations of
+  it for the bundled backends.
+- Add a `std` feature (implied by `z`) providing `std::io::Write` impls for the streaming decoders
+  and `decompress_woff2_from_reader` / `decompress_woff1_from_reader` helpers.
+
 ## 0.2.9
 - Fix a memory-usage regression introduced in 0.2.7: the WOFF2 output buffer could retain up to
   ~2x its final size in unused capacity. It is now shrunk to fit before being returned.

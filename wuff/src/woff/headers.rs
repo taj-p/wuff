@@ -88,10 +88,12 @@ pub struct WoffHeader {
 }
 
 impl WoffHeader {
+    /// Parse a WOFF1/WOFF2 header.
+    ///
+    /// Block offsets and lengths are validated against the `length` field of the header. Callers
+    /// must separately verify that `length` matches the actual size of the input (the one-shot
+    /// decoders check it immediately; the streaming decoders check it once the input has ended).
     pub fn parse(input: &mut impl Buf) -> Result<Self, WuffErr> {
-        let input_len = input.remaining();
-        let input_len_u32 = input_len as u32;
-
         // Read signature, validate it, and determine WOFF version
         let signature = Tag::from_u32(input.try_get_u32()?);
         let woff_version = match signature.as_ref() {
@@ -124,7 +126,6 @@ impl WoffHeader {
         };
 
         // Validate
-        bail_if!(header.length != input_len_u32);
         bail_if!(header.num_tables == 0);
 
         // Both the WOFF1 and WOFF2 specs have a reserved field, but:
@@ -134,20 +135,29 @@ impl WoffHeader {
         //      <https://www.w3.org/TR/WOFF2/#conform-mustNotUseReservedValue>
         bail_if!(header.woff_version == WoffVersion::Woff1 && header.reserved != 0);
 
+        let file_len = header.length;
         if header.meta_offset != 0 {
             bail_if!(
-                header.meta_offset >= input_len_u32
-                    || input_len_u32 - header.meta_offset < header.meta_length
+                header.meta_offset >= file_len
+                    || file_len - header.meta_offset < header.meta_length
             );
         }
         if header.priv_offset != 0 {
             bail_if!(
-                header.priv_offset >= input_len_u32
-                    || input_len_u32 - header.priv_offset < header.priv_length
+                header.priv_offset >= file_len
+                    || file_len - header.priv_offset < header.priv_length
             );
         }
 
         Ok(header)
+    }
+
+    /// Size in bytes of the header for the given WOFF version
+    pub const fn size_for(version: WoffVersion) -> usize {
+        match version {
+            WoffVersion::Woff1 => 44,
+            WoffVersion::Woff2 => 48,
+        }
     }
 
     pub fn is_collection(&self) -> bool {
@@ -186,70 +196,93 @@ impl TableDirectory {
 }
 
 impl TableDirectory {
-    pub fn parse_woff1(input: &mut impl Buf, num_tables: usize) -> Result<Self, WuffErr> {
-        let initial_remaining = input.remaining();
-
-        let mut tables = Vec::with_capacity(num_tables);
-        for _ in 0..num_tables {
-            let table = TableDirectoryEntry::parse_woff1(input)?;
-            // Check for for overflow
-            bail_if!(usize_will_overflow(
-                table.woff_offset as usize,
-                table.woff_length as usize
-            ));
-
-            tables.push(table);
+    /// An empty table directory, to be filled in entry-by-entry with
+    /// [`push_woff1_entry`](Self::push_woff1_entry) / [`push_woff2_entry`](Self::push_woff2_entry).
+    pub fn with_capacity(num_tables: usize) -> Self {
+        Self {
+            tables: Vec::with_capacity(num_tables),
+            size: 0,
+            uncompressed_size: 0,
         }
-
-        let size_of_directory = initial_remaining - input.remaining();
-        bail_if!(size_of_directory != num_tables * 20);
-
-        Ok(Self {
-            tables,
-            size: size_of_directory,
-            uncompressed_size: 0, // WOFF2 only
-        })
     }
 
-    pub fn parse_woff2(input: &mut impl Buf, num_tables: usize) -> Result<Self, WuffErr> {
-        let initial_remaining = input.remaining();
+    /// Size in bytes of a WOFF1 table directory entry
+    pub const WOFF1_ENTRY_SIZE: usize = 20;
 
+    /// Maximum size in bytes of a WOFF2 table directory entry:
+    /// flags (1) + tag (4) + origLength (UIntBase128, up to 5) + transformLength (UIntBase128, up to 5)
+    pub const WOFF2_ENTRY_MAX_SIZE: usize = 15;
+
+    /// Add an entry parsed with [`TableDirectoryEntry::parse_woff1`]
+    pub fn push_woff1_entry(&mut self, table: TableDirectoryEntry) -> Result<(), WuffErr> {
+        // Check for for overflow
+        bail_if!(usize_will_overflow(
+            table.woff_offset as usize,
+            table.woff_length as usize
+        ));
+        self.tables.push(table);
+        self.size += Self::WOFF1_ENTRY_SIZE;
+        Ok(())
+    }
+
+    /// Add an entry parsed with [`TableDirectoryEntry::parse_woff2`]. `entry_size` is the number
+    /// of bytes the entry occupied in the WOFF.
+    pub fn push_woff2_entry(
+        &mut self,
+        mut table: TableDirectoryEntry,
+        entry_size: usize,
+    ) -> Result<(), WuffErr> {
         // Tables in the CompressedFontData field of the WOFF are stored directly after each other
         // in the order they specified in the header. So we can determine the offset for each table
         // by adding up the lengths of each table (which are stored in the directory entries).
         //
         // <https://www.w3.org/TR/WOFF2/#table_format>
-        let mut offset_in_woff: usize = 0;
+        let offset_in_woff = self.uncompressed_size;
+        table.woff_offset = offset_in_woff as u32;
 
-        let mut tables = Vec::with_capacity(num_tables);
+        // Check for for overflow
+        bail_if!(usize_will_overflow(
+            offset_in_woff,
+            table.woff_length as usize
+        ));
+
+        // Add the length of the table to determine the offset of the next table. Tables are stored
+        // consecutively in the decompressed data block, so once all tables have been processed this
+        // is the expected size of that block.
+        self.uncompressed_size = offset_in_woff + table.woff_length as usize;
+        self.size += entry_size;
+        self.tables.push(table);
+        Ok(())
+    }
+
+    pub fn parse_woff1(input: &mut impl Buf, num_tables: usize) -> Result<Self, WuffErr> {
+        let initial_remaining = input.remaining();
+
+        let mut directory = Self::with_capacity(num_tables);
         for _ in 0..num_tables {
-            let mut table = TableDirectoryEntry::parse_woff2(input)?;
-            table.woff_offset = offset_in_woff as u32;
-
-            // Check for for overflow
-            bail_if!(usize_will_overflow(
-                offset_in_woff,
-                table.woff_length as usize
-            ));
-
-            // Add the length of the table to offset_in_woff to determine the offset of the next table
-            offset_in_woff += table.woff_length as usize;
-
-            tables.push(table);
+            let table = TableDirectoryEntry::parse_woff1(input)?;
+            directory.push_woff1_entry(table)?;
         }
 
-        // Because the table directory is variable length, we compute it's size (in bytes) by tracking how
-        // much data we have processed during processing. This allows us to know the offset that the next
-        // section of the file begins at.
         let size_of_directory = initial_remaining - input.remaining();
+        bail_if!(size_of_directory != num_tables * Self::WOFF1_ENTRY_SIZE);
 
-        Ok(Self {
-            tables,
-            size: size_of_directory,
-            // Tables are stored consecutively in the decompressed data block, so once all
-            // tables have been processed `offset_in_woff` is the expected size of that block.
-            uncompressed_size: offset_in_woff,
-        })
+        Ok(directory)
+    }
+
+    pub fn parse_woff2(input: &mut impl Buf, num_tables: usize) -> Result<Self, WuffErr> {
+        let mut directory = Self::with_capacity(num_tables);
+        for _ in 0..num_tables {
+            // Because the table directory is variable length, we compute its size (in bytes) by
+            // tracking how much data we consume during parsing. This allows us to know the offset
+            // that the next section of the file begins at.
+            let before = input.remaining();
+            let table = TableDirectoryEntry::parse_woff2(input)?;
+            let entry_size = before - input.remaining();
+            directory.push_woff2_entry(table, entry_size)?;
+        }
+
+        Ok(directory)
     }
 
     pub fn sort_tables(&mut self) {
@@ -396,12 +429,22 @@ pub struct CollectionDirectory {
 }
 
 impl CollectionDirectory {
-    pub fn parse(input: &mut impl Buf, table_directory: &TableDirectory) -> Result<Self, WuffErr> {
+    /// Maximum size in bytes of the collection directory header: version (4) + numFonts (255UInt16, up to 3)
+    pub const HEADER_MAX_SIZE: usize = 7;
+
+    /// Parse the `version` and `numFonts` fields, returning `(version, num_fonts)`
+    pub fn parse_header(input: &mut impl Buf) -> Result<(u32, u16), WuffErr> {
         let version = input.try_get_u32()?;
         let num_fonts = input.try_get_variable_255_u16()?;
 
         bail_if!(version != 0x00010000 && version != 0x00020000);
         bail_if!(num_fonts == 0);
+
+        Ok((version, num_fonts))
+    }
+
+    pub fn parse(input: &mut impl Buf, table_directory: &TableDirectory) -> Result<Self, WuffErr> {
+        let (version, num_fonts) = Self::parse_header(input)?;
 
         let mut fonts = Vec::with_capacity(num_fonts as usize);
         for _ in 0..num_fonts {
@@ -508,21 +551,53 @@ pub struct CollectionDirectoryEntry {
 }
 
 impl CollectionDirectoryEntry {
+    /// Maximum size in bytes of the fixed part of a collection directory entry:
+    /// numTables (255UInt16, up to 3) + flavor (4)
+    pub const FIXED_PART_MAX_SIZE: usize = 7;
+
+    /// Maximum size in bytes of a table index within a collection directory entry (255UInt16)
+    pub const INDEX_MAX_SIZE: usize = 3;
+
     pub fn parse(input: &mut impl Buf, tables: &TableDirectory) -> Result<Self, WuffErr> {
+        let (num_tables, flavor) = Self::parse_fixed_part(input)?;
+
+        let mut table_indices = Vec::with_capacity(num_tables as usize);
+        for _ in 0..num_tables {
+            table_indices.push(Self::parse_table_index(input, tables)?);
+        }
+
+        Self::from_table_indices(flavor, table_indices, tables)
+    }
+
+    /// Parse the `numTables` and `flavor` fields, returning `(num_tables, flavor)`
+    pub fn parse_fixed_part(input: &mut impl Buf) -> Result<(u16, Tag), WuffErr> {
         let num_tables = input.try_get_variable_255_u16()?;
         let flavor = Tag::from_u32(input.try_get_u32()?);
-
         bail_if!(num_tables == 0);
+        Ok((num_tables, flavor))
+    }
 
+    /// Parse a single (bounds-checked) table index
+    pub fn parse_table_index(
+        input: &mut impl Buf,
+        tables: &TableDirectory,
+    ) -> Result<u16, WuffErr> {
+        let table_index = input.try_get_variable_255_u16()?;
+        bail_if!(table_index as usize >= tables.len());
+        Ok(table_index)
+    }
+
+    /// Build (and validate) an entry from its flavor and (bounds-checked) table indices
+    pub fn from_table_indices(
+        flavor: Tag,
+        table_indices: Vec<u16>,
+        tables: &TableDirectory,
+    ) -> Result<Self, WuffErr> {
         let mut head_idx: Option<u16> = None;
         let mut hhea_idx: Option<u16> = None;
         let mut glyf_idx: Option<u16> = None;
         let mut loca_idx: Option<u16> = None;
-        let mut table_indices = Vec::with_capacity(num_tables as usize);
-        for _ in 0..num_tables {
-            let table_index = input.try_get_variable_255_u16()?;
-            bail_if!(table_index as usize >= tables.len());
-
+        for &table_index in &table_indices {
             match tables[table_index as usize].tag.as_ref() {
                 b"head" => head_idx = Some(table_index),
                 b"hhea" => hhea_idx = Some(table_index),
@@ -530,8 +605,6 @@ impl CollectionDirectoryEntry {
                 b"loca" => loca_idx = Some(table_index),
                 _ => { /* do nothing */ }
             }
-
-            table_indices.push(table_index);
         }
 
         // If we have both glyf and loca make sure they are consecutive

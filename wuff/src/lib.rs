@@ -7,28 +7,44 @@
 #![allow(clippy::collapsible_if)]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 #[cfg(feature = "brotli")]
 mod brotli;
 mod decompress_woff1;
 mod decompress_woff2;
 mod error;
+mod stream;
 mod table_tags;
 mod variable_length;
 mod woff;
+mod woff1_stream;
+mod woff2_stream;
 
 use bytes::BufMut;
 pub use decompress_woff1::decompress_woff1_with_custom_z;
 pub use decompress_woff2::decompress_woff2_with_custom_brotli;
 pub use error::WuffErr;
+pub use stream::{DecompressProgress, DecompressStatus, StreamDecompressor};
+pub use woff1_stream::Woff1Decoder;
+pub use woff2_stream::Woff2Decoder;
 
 #[cfg(feature = "z")]
 #[cfg_attr(docsrs, doc(cfg(feature = "z")))]
-pub use decompress_woff1::decompress_woff1;
+pub use decompress_woff1::{ZlibDecompressor, decompress_woff1};
+
+#[cfg(all(feature = "z", feature = "std"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "z", feature = "std"))))]
+pub use decompress_woff1::decompress_woff1_from_reader;
 
 #[cfg(feature = "brotli")]
 #[cfg_attr(docsrs, doc(cfg(feature = "brotli")))]
-pub use brotli::decompress_woff2;
+pub use brotli::{BrotliDecompressor, decompress_woff2};
+
+#[cfg(all(feature = "brotli", feature = "std"))]
+#[cfg_attr(docsrs, doc(cfg(all(feature = "brotli", feature = "std"))))]
+pub use brotli::decompress_woff2_from_reader;
 
 const HEAD: Tag = Tag::new(b"head");
 const HHEA: Tag = Tag::new(b"hhea");

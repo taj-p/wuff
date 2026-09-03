@@ -1,6 +1,9 @@
 //! Running the conformance tests: decode each WOFF2 file (from the encoded
 //! cache or the committed wpt suite) with all three decoders, compare their
 //! output, and summarise the results into a report.
+//!
+//! wuff's streaming decoder is also run on every input (fed in chunks) and
+//! must produce exactly the same result as wuff's one-shot decoder.
 
 use rayon::prelude::*;
 use std::fmt::Write as _;
@@ -229,6 +232,40 @@ fn test_font(decompress: &Path, case: &TestCase, scratch: &Path) -> Outcome {
         Err(payload) => return Outcome::Panic(panic_message(payload)),
     };
     let capi = capi::decode(&woff2_bytes);
+
+    // The streaming decoder must agree exactly with the one-shot decoder. Use a
+    // chunk size that varies with the input so that chunk boundaries fall in
+    // different places (header, directory, compressed data) for different fonts.
+    let chunk_size = 1 + woff2_bytes.len() % 4093;
+    let wuff_stream = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut decoder = wuff::Woff2Decoder::new();
+        for chunk in woff2_bytes.chunks(chunk_size) {
+            decoder.push(chunk)?;
+        }
+        decoder.finish()
+    })) {
+        Ok(result) => result,
+        Err(payload) => return Outcome::Panic(panic_message(payload)),
+    };
+    match (&wuff, &wuff_stream) {
+        (Ok(wuff_out), Ok(stream_out)) if wuff_out != stream_out => {
+            return Outcome::Mismatch(describe_mismatch(
+                "wuff",
+                wuff_out,
+                "wuff-stream",
+                stream_out,
+            ));
+        }
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => {
+            let status = |ok: bool| if ok { "accepted" } else { "rejected" };
+            return Outcome::Disagreement(format!(
+                "wuff {}, wuff-stream {} (chunk size {chunk_size})",
+                status(wuff.is_ok()),
+                status(wuff_stream.is_ok()),
+            ));
+        }
+        _ => {}
+    }
 
     match (&cpp, &wuff, &capi) {
         // All decoders succeed

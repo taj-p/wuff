@@ -25,8 +25,12 @@ required-features = ["brotli", "z"]
 
 [features]
 default = ["brotli", "z"]
+# Enables the `std::io` integrations of the streaming decoders (`std::io::Write` impls and the
+# `decompress_*_from_reader` helpers).
+std = []
 brotli = ["dep:brotli-decompressor"]
-z = ["dep:flate2"]
+# `flate2` is std-only, so this feature implies `std`.
+z = ["dep:flate2", "std"]
 font_compression_bin = []
 debug = []
 
@@ -39,6 +43,10 @@ brotli-decompressor = { version = "5.0.0", optional = true, default-features = f
 # no_std targets. no_std users can supply their own decompressor via
 # `decompress_woff1_with_custom_z`.
 flate2 = { version = "1.1.2", optional = true }
+
+[dev-dependencies]
+# Used by the streaming tests to synthesise WOFF1 inputs
+flate2 = "1.1.2"
 
 [package.metadata.docs.rs]
 all-features = true

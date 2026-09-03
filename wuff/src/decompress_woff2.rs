@@ -24,7 +24,7 @@ const K_MAX_PLAUSIBLE_COMPRESSION_RATIO: f32 = 100.0;
 
 // Absolute cap on the decompressed data and reconstructed font size (matches upstream woff2's
 // `kDefaultMaxSize`). The compression-ratio check alone permits huge outputs for large inputs.
-const MAX_OUTPUT_SIZE: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_OUTPUT_SIZE: usize = 128 * 1024 * 1024;
 
 #[allow(clippy::type_complexity)]
 /// Decompress a WOFF2 file using a custom brotli decompressor passed as a closure
@@ -42,6 +42,7 @@ pub fn decompress_woff2_with_custom_brotli(
     // Parse header, table directory and collection directory
     let header = WoffHeader::parse(&mut input)?;
     bail_if!(header.woff_version != WoffVersion::Woff2);
+    bail_if!(header.length as usize != full_input_len);
 
     let table_directory = TableDirectory::parse_woff2(&mut input, header.num_tables as usize)?;
     let mut collection_directory = if header.is_collection() {
@@ -51,8 +52,42 @@ pub fn decompress_woff2_with_custom_brotli(
     };
 
     // Validate header (blocks do not overlap, and have at most 3 bytes padding between them)
-
     let compressed_offset = full_input_len - input.len();
+    validate_block_layout(&header, compressed_offset)?;
+
+    // Re-order tables in output (OTSpec) order
+    collection_directory.sort_tables_within_each_font(&table_directory);
+
+    // Validate compression ratio and output size BEFORE decompressing so an implausible size never
+    // drives allocation/decompression.
+    validate_sizes(&header, &table_directory)?;
+
+    // Decompress data with brotli decoder. We pass the trusted `uncompressed_size` as the hard
+    // upper bound on the size of the decompressed data.
+    let compressed_data = &input[0..(header.total_compressed_size as usize)];
+    let decompressed_data = decompress_brotli(compressed_data, table_directory.uncompressed_size)
+        .map_err(|_| WuffErr::GenericError)?;
+
+    reconstruct_woff2(
+        &header,
+        &table_directory,
+        &collection_directory,
+        &decompressed_data,
+    )
+}
+
+/// Validate the layout of the blocks in a WOFF2 file: the compressed data block, the (optional)
+/// metadata block and the (optional) private data block must appear in that order directly after
+/// the directories, must not overlap, and have at most 3 bytes of padding between them.
+///
+/// `compressed_offset` is the offset of the compressed data block from the start of the file
+/// (i.e. the combined size of the header, table directory and collection directory). The length
+/// of the file is taken from the (validated) header.
+pub(crate) fn validate_block_layout(
+    header: &WoffHeader,
+    compressed_offset: usize,
+) -> Result<(), WuffErr> {
+    let full_input_len = header.length as usize;
     bail_if!(compressed_offset > u32::MAX as usize);
 
     let mut src_offset = Round4!(compressed_offset + header.total_compressed_size as usize);
@@ -72,17 +107,21 @@ pub fn decompress_woff2_with_custom_brotli(
 
     bail_if!(src_offset != Round4!(full_input_len));
 
-    // Re-order tables in output (OTSpec) order
-    collection_directory.sort_tables_within_each_font(&table_directory);
-    let num_fonts = collection_directory.fonts.len();
+    Ok(())
+}
 
-    // Compute compression ratio using the trusted, table-directory-derived uncompressed size
-    // (not the untrusted `totalSfntSize` from the file header). Perform the plausibility check
-    // BEFORE decompressing so an implausible size never drives allocation/decompression.
+/// Validate the compression ratio and the size of the decompressed data block.
+///
+/// Uses the trusted, table-directory-derived uncompressed size (not the untrusted `totalSfntSize`
+/// from the file header). Must be performed BEFORE decompressing so an implausible size never
+/// drives allocation/decompression.
+pub(crate) fn validate_sizes(
+    header: &WoffHeader,
+    table_directory: &TableDirectory,
+) -> Result<(), WuffErr> {
     let compression_ratio: f32 =
-        (table_directory.uncompressed_size as f32) / (raw_woff_data.len() as f32);
+        (table_directory.uncompressed_size as f32) / (header.length as f32);
 
-    // Validate header (and compression ratio)
     bail_if!(header.total_sfnt_size < 1);
     bail_with_msg_if!(
         compression_ratio > K_MAX_PLAUSIBLE_COMPRESSION_RATIO,
@@ -91,11 +130,20 @@ pub fn decompress_woff2_with_custom_brotli(
     );
     bail_if!(table_directory.uncompressed_size > MAX_OUTPUT_SIZE);
 
-    // Decompress data with brotli decoder. We pass the trusted `uncompressed_size` as the hard
-    // upper bound on the size of the decompressed data.
-    let compressed_data = &input[0..(header.total_compressed_size as usize)];
-    let decompressed_data = decompress_brotli(compressed_data, table_directory.uncompressed_size)
-        .map_err(|_| WuffErr::GenericError)?;
+    Ok(())
+}
+
+/// Reconstruct the OpenType font(s) from the decompressed WOFF2 data block.
+///
+/// `collection_directory` must already have had its tables sorted into output order
+/// (see [`CollectionDirectory::sort_tables_within_each_font`]).
+pub(crate) fn reconstruct_woff2(
+    header: &WoffHeader,
+    table_directory: &TableDirectory,
+    collection_directory: &CollectionDirectory,
+    decompressed_data: &[u8],
+) -> Result<Vec<u8>, WuffErr> {
+    let num_fonts = collection_directory.fonts.len();
 
     // The decompressed data block must be exactly the size of the tables it contains
     // (tables are stored consecutively with no padding or extraneous data).
@@ -107,7 +155,7 @@ pub fn decompress_woff2_with_custom_brotli(
     // a slight over-estimate for conformant fonts), falling back to that size otherwise. Both are
     // clamped to the compression-ratio limit and `MAX_OUTPUT_SIZE` since `origLength` is also
     // attacker-controlled.
-    let expected_sfnt_size: u64 = compute_header_size(&collection_directory, header.is_collection())
+    let expected_sfnt_size: u64 = compute_header_size(collection_directory, header.is_collection())
         as u64
         + table_directory
             .iter()
@@ -117,7 +165,7 @@ pub fn decompress_woff2_with_custom_brotli(
     let sfnt_size_is_plausible = total_sfnt_size <= expected_sfnt_size
         && total_sfnt_size >= table_directory.uncompressed_size as u64;
     let max_plausible_size =
-        (K_MAX_PLAUSIBLE_COMPRESSION_RATIO as u64).saturating_mul(raw_woff_data.len() as u64);
+        (K_MAX_PLAUSIBLE_COMPRESSION_RATIO as u64).saturating_mul(header.length as u64);
     let capacity_hint = if sfnt_size_is_plausible {
         total_sfnt_size
     } else {
@@ -127,16 +175,16 @@ pub fn decompress_woff2_with_custom_brotli(
     .min(MAX_OUTPUT_SIZE as u64) as usize;
     let mut out: Vec<u8> = Vec::with_capacity(capacity_hint);
 
-    let mut out_header = generate_header(&header, &table_directory, &collection_directory);
+    let mut out_header = generate_header(header, table_directory, collection_directory);
     out.extend_from_slice(&out_header.data);
 
     // Metadata for tables that have been written. Index corresponds to the table's index within the tables Vec
     let mut table_metadata: Vec<Option<TableMetadata>> = vec![None; header.num_tables as usize];
     for i in 0..num_fonts {
         reconstruct_font(
-            &decompressed_data,
-            &header,
-            &table_directory,
+            decompressed_data,
+            header,
+            table_directory,
             &collection_directory.fonts[i],
             &mut out_header,
             &mut table_metadata,
